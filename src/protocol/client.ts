@@ -16,6 +16,14 @@ import {
   type ChatIdentity,
 } from './client-identity.ts'
 import { classifyUpstreamError } from './errors.ts'
+import {
+  CHECKIN_CLAIM_PATH,
+  CHECKIN_STATUS_PATH,
+  parseCheckinCampaign,
+  parseCheckinClaim,
+  type WorkBuddyCheckinCampaign,
+  type WorkBuddyCheckinClaim,
+} from '../checkin/protocol.ts'
 import type { WorkBuddyCredential } from '../credential/store.ts'
 import type { ProbeAttempt } from '../probe/probe.ts'
 import { PROBE_MAX_TOKENS, PROBE_PROMPT } from '../probe/probe.ts'
@@ -1294,6 +1302,56 @@ export class WorkBuddyUpstreamClient {
    * `enterpriseId` must stay on the measured personal path instead of being
    * moved onto an unmeasured one.
    */
+  /**
+   * POST the billing gateway's daily check-in campaign status.
+   *
+   * Same host, headers and envelope as {@link fetchCredits}: the campaign lives
+   * on the billing gateway, not on the chat host, and the gateway rejects the
+   * chat host's UA-shaped requests with an HTML 404.
+   * @param credential - the resolved credential.
+   * @returns the campaign as the gateway describes it.
+   */
+  async fetchCheckinCampaign(credential: WorkBuddyCredential): Promise<WorkBuddyCheckinCampaign> {
+    const response = await fetch(`${billingBase(credential)}${CHECKIN_STATUS_PATH}`, {
+      method: 'POST',
+      headers: billingHeaders(credential),
+      body: '{}',
+      signal: AbortSignal.timeout(JSON_TIMEOUT_MS),
+    })
+    const envelope = await readEnvelope(response)
+    if (!response.ok || envelope.code !== 0) throw envelopeError(response.status, envelope)
+    const campaign = parseCheckinCampaign(envelope.data)
+    if (campaign === undefined) {
+      throw new Error('workbuddy check-in status answered a non-object payload')
+    }
+    return campaign
+  }
+
+  /**
+   * POST the daily check-in claim.
+   *
+   * A `code: 0` answer does not by itself prove credit was granted: a repeat
+   * claim on an already-claimed day answers `code: 0` too. Callers confirm by
+   * re-reading {@link fetchCheckinCampaign} and checking `todayCheckedIn`.
+   * @param credential - the resolved credential.
+   * @returns what the gateway says this claim granted.
+   */
+  async claimCheckin(credential: WorkBuddyCredential): Promise<WorkBuddyCheckinClaim> {
+    const response = await fetch(`${billingBase(credential)}${CHECKIN_CLAIM_PATH}`, {
+      method: 'POST',
+      headers: billingHeaders(credential),
+      body: '{}',
+      signal: AbortSignal.timeout(JSON_TIMEOUT_MS),
+    })
+    const envelope = await readEnvelope(response)
+    if (!response.ok || envelope.code !== 0) throw envelopeError(response.status, envelope)
+    const claim = parseCheckinClaim(envelope.data)
+    if (claim === undefined) {
+      throw new Error('workbuddy check-in claim answered a non-object payload')
+    }
+    return claim
+  }
+
   async fetchCredits(credential: WorkBuddyCredential): Promise<WorkBuddyCredits> {
     if (
       regionOf(credential.domain) === 'cn' &&

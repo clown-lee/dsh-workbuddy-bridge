@@ -16,8 +16,10 @@
  */
 
 import {
+  WORKBUDDY_AI_CHECKIN_PATH,
   WORKBUDDY_AI_STATUS_PATH,
   WORKBUDDY_AI_PROBE_PATH,
+  WORKBUDDY_CHECKIN_PATH,
   WORKBUDDY_PROBE_PATH,
   WORKBUDDY_STATUS_PATH,
 } from './shared/paths.ts'
@@ -62,6 +64,8 @@ export interface WorkBuddyVariant {
   statusPath: string
   /** Same-origin probe-control route consumed by this variant's card. */
   probePath: string
+  /** Same-origin daily check-in route consumed by this variant's card. */
+  checkinPath: string
 }
 
 /** CN WorkBuddy first: the existing provider keeps its id, paths, and copy. */
@@ -79,6 +83,7 @@ export const WORKBUDDY_VARIANTS: readonly WorkBuddyVariant[] = [
     visibilityFilename: '.workbuddy-model-visibility.json',
     statusPath: WORKBUDDY_STATUS_PATH,
     probePath: WORKBUDDY_PROBE_PATH,
+    checkinPath: WORKBUDDY_CHECKIN_PATH,
   },
   {
     id: 'workbuddy-ai',
@@ -93,6 +98,7 @@ export const WORKBUDDY_VARIANTS: readonly WorkBuddyVariant[] = [
     visibilityFilename: '.workbuddy-ai-model-visibility.json',
     statusPath: WORKBUDDY_AI_STATUS_PATH,
     probePath: WORKBUDDY_AI_PROBE_PATH,
+    checkinPath: WORKBUDDY_AI_CHECKIN_PATH,
   },
 ]
 

@@ -26,6 +26,55 @@ export const WORKBUDDY_AI_STATUS_PATH = '/plugins/dsh-workbuddy-bridge/ai/status
 export const WORKBUDDY_AI_PROBE_PATH = '/plugins/dsh-workbuddy-bridge/ai/probe'
 
 /**
+ * Daily check-in route, one per variant.
+ *
+ * A GET (with an optional `?force=1`) that reports where today's unattended
+ * check-in stands, and re-runs it on demand. Read-and-trigger rather than
+ * read-only because the user pressing a "check in now" affordance must be able
+ * to make it happen; it carries no credential material and answers through the
+ * same loopback guard as the status route.
+ */
+export const WORKBUDDY_CHECKIN_PATH = '/plugins/dsh-workbuddy-bridge/checkin'
+export const WORKBUDDY_AI_CHECKIN_PATH = '/plugins/dsh-workbuddy-bridge/ai/checkin'
+
+/** Where one Beijing day's unattended check-in stands. */
+export type WorkBuddyWebCheckinState =
+  /** Armed for the next daily run. */
+  | 'idle'
+  /** A run is in flight right now. */
+  | 'checking'
+  /** Today's credit is claimed. */
+  | 'claimed'
+  /** The campaign exists but is outside its window. */
+  | 'inactive'
+  /** No credential to claim with. */
+  | 'signed-out'
+  /** The gateway refused or the request failed; see `error`. */
+  | 'failed'
+
+/** The check-in row the plugin card renders. */
+export interface WorkBuddyWebCheckin {
+  /** Whether the automatic run is enabled in settings. */
+  enabled: boolean
+  /** Where today's attempt stands. */
+  state: WorkBuddyWebCheckinState
+  /** Beijing day key this answer describes (`YYYY-MM-DD`). */
+  day: string
+  /** When the last attempt finished, epoch ms. */
+  atMs?: number
+  /** Credit granted by the run that claimed today, when one did. */
+  credit?: number
+  /** Consecutive days, from the gateway. */
+  streakDays?: number
+  /** Campaign name, from the gateway. */
+  activityName?: string
+  /** Lifetime campaign credit, from the gateway. */
+  totalCredits?: number
+  /** Why the last attempt did not claim, when it did not. */
+  error?: string
+}
+
+/**
  * Plugin-owned per-message credit route.
  *
  * A read-only GET taking `?sessionId=…`, answering `messageId → credit` for one

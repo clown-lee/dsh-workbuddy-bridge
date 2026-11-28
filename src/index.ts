@@ -39,11 +39,13 @@ import {
   type AssistantMessageEventData,
 } from './llm/credit-log.ts'
 import { WorkBuddyProbeService } from './probe/service.ts'
+import { WorkBuddyCheckinService } from './checkin/service.ts'
 import { resolveEfforts } from './probe/efforts.ts'
 import { WorkBuddyProbeStore, workbuddyProbePath } from './probe/store.ts'
 import { WorkBuddyUpstreamClient } from './protocol/client.ts'
 import { registerWorkBuddyStatusRoute } from './web/status.ts'
 import { registerWorkBuddyCreditRoute } from './web/credit.ts'
+import { registerWorkBuddyCheckinRoute } from './web/checkin.ts'
 import { createProbeKey, registerWorkBuddyProbeRoute } from './web/probe-route.ts'
 import type { WorkBuddyModelInfo } from './catalog/index.ts'
 import type { WorkBuddyWebCatalog, WorkBuddyWebProbeSection } from './shared/paths.ts'
@@ -241,6 +243,15 @@ export interface Config {
   probeConsent: boolean
   /** Use the largest context window the international catalog explicitly offers. */
   useMaximumContextWindow: boolean
+  /**
+   * Claim the daily check-in credit without being asked.
+   *
+   * On by default: the campaign pays credit for claiming a day, and a user who
+   * installed this plugin precisely so they would not have to keep the desktop
+   * app open should not have to open it once a day to collect. Off still leaves
+   * the manual route (`GET ...?force=1`) working.
+   */
+  autoCheckin: boolean
 }
 
 /** Explicit CN desktop auth-file path (shared by the plugin schema and its section). */
@@ -270,6 +281,18 @@ const MAXIMUM_CONTEXT_WINDOW_FIELD = z
   .description(
     'Use the largest context window declared by WorkBuddy AI when alternatives are available (on by default)',
   )
+/**
+ * Unattended daily check-in.
+ *
+ * On by default: the campaign grants credit for claiming a day, so a user who
+ * installed this plugin to avoid opening the desktop app should not have to
+ * open it once a day anyway. Turning it off leaves the manual route in place.
+ */
+const AUTO_CHECKIN_FIELD = z
+  .boolean()
+  .default(true)
+  .volatile()
+  .description('Claim the daily WorkBuddy check-in credit automatically (on by default)')
 
 /**
  * Every field is `.volatile()`, and both reasons matter:
@@ -314,6 +337,7 @@ export const Config = z.object({
   authFileAI: AUTH_FILE_AI_FIELD,
   probeConsent: PROBE_CONSENT_FIELD,
   useMaximumContextWindow: MAXIMUM_CONTEXT_WINDOW_FIELD,
+  autoCheckin: AUTO_CHECKIN_FIELD,
 })
 
 /**
@@ -335,6 +359,7 @@ function configOf(refs: ConfigRefs): Config {
     authFileAI: refs.authFileAI.get() ?? '',
     probeConsent: refs.probeConsent?.get() ?? false,
     useMaximumContextWindow: refs.useMaximumContextWindow?.get() ?? true,
+    autoCheckin: refs.autoCheckin?.get() ?? true,
   }
 }
 
@@ -346,6 +371,14 @@ interface VariantRuntime {
   catalog: WorkBuddyCatalog
   probeStore: WorkBuddyProbeStore
   probeService: WorkBuddyProbeService
+  /**
+   * The unattended daily check-in for this variant.
+   *
+   * Started in `apply` and disposed in the teardown: the schedule belongs to
+   * the variant, so switching accounts changes which credential is claimed with
+   * without restarting the timer.
+   */
+  checkin: WorkBuddyCheckinService
   /**
    * Response id → what that response cost, as the upstream reported it.
    *
@@ -544,6 +577,12 @@ function createVariantRuntime(
     catalog,
     probeStore,
     probeService,
+    checkin: new WorkBuddyCheckinService({
+      variant,
+      store,
+      client,
+      enabled: () => config.autoCheckin !== false,
+    }),
     creditLog: new WorkBuddyCreditLog(),
     creditIndex,
     savedCatalogs,
@@ -994,6 +1033,10 @@ export function apply(ctx: Context, refs: ConfigRefs): void {
         },
         probeKey,
       )
+      registerWorkBuddyCheckinRoute(webCtx, {
+        path: runtime.variant.checkinPath,
+        checkin: runtime.checkin,
+      })
     }
   })
 
@@ -1037,10 +1080,16 @@ export function apply(ctx: Context, refs: ConfigRefs): void {
     })
   })
 
+  // Unattended check-in for every variant. Each one decides for itself whether
+  // a run is actually due — today already claimed, campaign inactive, signed
+  // out — so this only has to arm the timer, never guess.
+  for (const runtime of runtimes) runtime.checkin.start()
+
   ctx.effect(() => () => {
     stopped = true
     for (const timer of timers) clearInterval(timer)
     timers.length = 0
+    for (const runtime of runtimes) runtime.checkin.dispose()
     void clearHostHeartbeat()
   })
 

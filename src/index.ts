@@ -510,6 +510,16 @@ interface VariantRuntime {
   invalidate: () => void
   /** Whether the provider registered successfully. */
   registered: boolean
+  /**
+   * Tear this variant's provider down again, when it registered.
+   *
+   * Slots can appear and disappear while the plugin runs (an account sign-in
+   * writes a document, a deletion removes one), so registration has to be
+   * reversible: without it a departed account would keep its group in the
+   * picker for the lifetime of the process. Idempotent — the teardown and the
+   * reconcile loop may both call it.
+   */
+  release: (() => void) | undefined
 }
 
 /** One catalog request plus the identity state it is allowed to update. */
@@ -686,6 +696,7 @@ function createVariantRuntime(
     inflightFetch: undefined,
     invalidate: () => {},
     registered: false,
+    release: undefined,
   }
 }
 
@@ -834,20 +845,30 @@ async function startVariant(ctx: Context, runtime: VariantRuntime): Promise<bool
     // provider metadata and catalog, and `/model` resolves through the
     // adapter, so both are unaffected.
     const releaseAdapter = ctx.llm.registerAdapter([variant.id], workbuddy.adapter)
+    // One teardown for the adapter and the shim, reachable from two places: the
+    // context disposal at plugin stop, and the slot reconcile when an account
+    // document disappears while the plugin is running. Idempotent, because both
+    // can run for the same runtime.
+    let released = false
+    const release = (): void => {
+      if (released) return
+      released = true
+      runtime.release = undefined
+      runtime.registered = false
+      releaseAdapter()
+      void shim.close()
+    }
+    runtime.release = release
+    runtime.registered = true
     try {
-      ctx.effect(() => () => {
-        releaseAdapter()
-        void shim.close()
-      })
+      ctx.effect(() => release)
     } catch {
       // `ctx.effect` throws when the context is already disposed, so the
       // disposer it would have registered never runs: release this variant's
       // own registration (and its shim) here instead.
-      releaseAdapter()
-      void shim.close()
+      release()
     }
-    runtime.registered = true
-    return true
+    return runtime.registered
   } catch (error: unknown) {
     ctx.logger.error(
       `dsh-workbuddy-bridge: ${variant.displayName} provider registration failed`,
@@ -909,10 +930,10 @@ export function apply(ctx: Context, refs: ConfigRefs): void {
    * Every runtime to bring up: one primary per product, plus one per stored
    * account slot.
    *
-   * Slots are read once, here, so the set is fixed for the lifetime of this
-   * plugin instance — a restart is what picks up a newly written document,
-   * the same way a new sign-in is picked up by the credential sweep rather
-   * than by rebuilding providers.
+   * Read here for the first bring-up; afterwards {@link reconcileSlots} keeps
+   * the list current, so an account that signs in (or whose document is
+   * removed) while the plugin runs gains or loses its group without a restart.
+   * The array identity is therefore stable and only ever mutated in place.
    */
   const buildRuntimes = (): VariantRuntime[] => {
     const initial = config()
@@ -939,6 +960,8 @@ export function apply(ctx: Context, refs: ConfigRefs): void {
   // card's "add an account" copy before any account has been snapshotted.
   ensureWorkBuddyAccountsDirectory()
   const runtimes = buildRuntimes()
+  /** Guards {@link reconcileSlots} against an overlapping sweep. */
+  let reconciling = false
 
   // Same-origin routes backing each Plugin-configuration card; the webServer
   // service is optional (a headless profile serves no browser).
@@ -1026,6 +1049,16 @@ export function apply(ctx: Context, refs: ConfigRefs): void {
     runtime.invalidate()
   }
 
+  /**
+   * Mounts one runtime's same-origin routes, once the web server is available.
+   *
+   * Assigned inside the `webServer` injection below and called again from
+   * {@link reconcileSlots} for every account slot discovered while the plugin
+   * runs: a route set is per runtime, so a slot that appears later needs its own
+   * card endpoints or its group has no working configuration card.
+   */
+  let mountRuntimeRoutes: ((runtime: VariantRuntime) => void) | undefined
+
   ctx.inject(['webServer'], (webCtx) => {
     // Mounted once, not per variant: the accounting is already keyed by DSH
     // message id, and a conversation can switch between the two products — or
@@ -1058,7 +1091,7 @@ export function apply(ctx: Context, refs: ConfigRefs): void {
         return rows
       },
     })
-    for (const runtime of runtimes) {
+    mountRuntimeRoutes = (runtime): void => {
       registerWorkBuddyStatusRoute(webCtx, {
         path: runtime.variant.statusPath,
         store: runtime.store,
@@ -1184,6 +1217,10 @@ export function apply(ctx: Context, refs: ConfigRefs): void {
         checkin: runtime.checkin,
       })
     }
+    // The primaries exist from the start; slots are mounted here too so a
+    // pre-existing account document gets its card routes exactly like the
+    // accounts that have always been there.
+    for (const runtime of runtimes) mountRuntimeRoutes(runtime)
   })
 
   /**
@@ -1437,6 +1474,10 @@ export function apply(ctx: Context, refs: ConfigRefs): void {
     )?.uid
 
   const adoptBeforeRegistering = async (runtime: VariantRuntime): Promise<void> => {
+    // Re-judged on every pass, not latched: a slot suppressed because it matched
+    // the signed-in account must be able to register once that account changes,
+    // which is exactly what the reconcile sweep re-runs this for.
+    runtime.duplicateAccount = false
     const credential = await readCredential(runtime)
     if (stopped) return
     if (credential !== undefined) runtime.uid = credential.uid
@@ -1466,8 +1507,110 @@ export function apply(ctx: Context, refs: ConfigRefs): void {
     )
   }
 
+  /**
+   * Reconcile the account slots against the documents on disk.
+   *
+   * Runs on every credential sweep so a sign-in (or a removed document) takes
+   * effect without restarting DSH:
+   *
+   * - a document that appeared since the last sweep becomes a runtime, adopts
+   *   its identity, mounts its card routes, and registers its own provider;
+   * - a document that went away has its provider released and its runtime
+   *   dropped, so the picker does not keep a group for an account that is gone;
+   * - a slot that duplicates the signed-in account stays suppressed until the
+   *   desktop signs into someone else — then it registers like any other.
+   *
+   * Guarded rather than re-entrant: a sweep that overlaps the previous one
+   * returns immediately, so two registrations for the same uid can never race.
+   */
+  const reconcileSlots = async (): Promise<void> => {
+    if (stopped || reconciling) return
+    if (config().discoverAccounts !== true) return
+    reconciling = true
+    try {
+      for (const base of WORKBUDDY_VARIANTS) {
+        // Who the desktop app is signed into *now*, refreshed before the slot
+        // comparison: the duplicate test is only correct against the current
+        // sign-in, and after an account switch the primary's recorded uid is
+        // still the previous one — which would wrongly suppress the departed
+        // account's own document as a "duplicate".
+        const primary = runtimes.find(
+          (candidate) => candidate.slot === undefined && candidate.baseVariant.id === base.id,
+        )
+        if (primary !== undefined) {
+          const current = await readCredential(primary)
+          if (stopped) return
+          if (current !== undefined) primary.uid = current.uid
+          else delete primary.uid
+        }
+        const slots = readWorkBuddyAccountSlots(base)
+        const present = new Set(slots.map((slot) => slot.path))
+
+        // Departures first: a document that is gone frees its provider id, so a
+        // re-creation in the same sweep cannot collide with the stale one.
+        for (const runtime of [...runtimes]) {
+          if (runtime.slot === undefined || runtime.baseVariant.id !== base.id) continue
+          if (present.has(runtime.slot.path)) continue
+          const index = runtimes.indexOf(runtime)
+          if (index >= 0) runtimes.splice(index, 1)
+          runtime.checkin.dispose()
+          adoptIdentity(runtime, undefined, undefined)
+          // Drops the group from the picker; the *adapter* release is what frees
+          // the provider id, so both are needed.
+          runtime.release?.()
+          lastIdentities.delete(runtime.variant.id)
+          lastAccounts.delete(runtime.variant.id)
+        }
+
+        for (const slot of slots) {
+          const existing = runtimes.find(
+            (runtime) => runtime.slot !== undefined && runtime.slot.path === slot.path,
+          )
+          if (existing !== undefined) {
+            // Registered slots are the sweep's business from here on; only a
+            // suppressed duplicate is reconsidered, because the desktop may have
+            // signed into a third account since.
+            if (existing.duplicateAccount !== true || existing.registered) continue
+            if (primaryUidOf(base) === existing.uid) continue
+            await adoptBeforeRegistering(existing)
+            if (stopped || existing.duplicateAccount === true) continue
+            mountRuntimeRoutes?.(existing)
+            existing.checkin.start()
+            await startVariant(ctx, existing)
+            if (existing.registered) void syncVariant(existing)
+            continue
+          }
+          const runtime = createVariantRuntime(
+            config(),
+            workbuddySlotVariant(base, slot),
+            identityOf,
+            accountOf,
+            creditIndex,
+            slot,
+          )
+          runtimes.push(runtime)
+          await adoptBeforeRegistering(runtime)
+          if (stopped) return
+          if (runtime.duplicateAccount === true) {
+            // Kept, not dropped: it is reconsidered above once the primary
+            // account changes, and the accounts route already skips it.
+            runtime.checkin.dispose()
+            continue
+          }
+          mountRuntimeRoutes?.(runtime)
+          runtime.checkin.start()
+          await startVariant(ctx, runtime)
+          if (runtime.registered) void syncVariant(runtime)
+        }
+      }
+    } finally {
+      reconciling = false
+    }
+  }
+
   /** Run one reconcile sweep across both variants. */
   const syncAll = async (): Promise<void> => {
+    await reconcileSlots()
     for (const runtime of runtimes) await syncVariant(runtime)
   }
 

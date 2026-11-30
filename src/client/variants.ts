@@ -62,7 +62,66 @@ export const AI_CARD_VARIANT: WorkBuddyCardVariant = {
 /** Both variants, in display order. */
 export const CARD_VARIANTS: readonly WorkBuddyCardVariant[] = [CN_CARD_VARIANT, AI_CARD_VARIANT]
 
-/** The card (and therefore the routes) a selected provider belongs to. */
+/**
+ * The separator between a base variant's id and an account slot's suffix.
+ *
+ * Mirrors `src/accounts.ts`: an account the plugin serves from its own
+ * credential copy registers a provider named `<base>--<slug>`, and that slot's
+ * routes are the base ones with `/<slug>` appended. Both halves of that rule
+ * live here so the browser can resolve a slot without reading the host's
+ * variant table.
+ */
+const SLOT_SEPARATOR = '--'
+
+/**
+ * The suffix an account slot appends to its base variant's id.
+ *
+ * Returns `undefined` for a provider this plugin does not own, and for a
+ * malformed suffix — a bare trailing separator must not resolve to a card whose
+ * routes would then be read against the primary account's balance.
+ */
+function slotSuffixOf(provider: string, base: WorkBuddyCardVariant): string | undefined {
+  const prefix = `${base.id}${SLOT_SEPARATOR}`
+  if (!provider.startsWith(prefix)) return undefined
+  const suffix = provider.slice(prefix.length)
+  if (suffix === '' || suffix.includes('/')) return undefined
+  return suffix
+}
+
+/**
+ * Cached slot cards, keyed by provider id.
+ *
+ * Identity matters as much as content here: both composer controls put the
+ * resolved card in a `useEffect` dependency list, so a freshly built object on
+ * every render would re-run those effects forever — a slot provider would loop
+ * fetch → setState → render → fetch. The cache makes `cardVariantFor` return a
+ * stable reference, which is what a hook dependency needs.
+ */
+const SLOT_CARDS = new Map<string, WorkBuddyCardVariant>()
+
+/**
+ * The card (and therefore the routes) a selected provider belongs to.
+ *
+ * Both account slots and the base variants resolve here, which is what lets the
+ * composer's balance readout describe *the account actually selected* rather
+ * than only the one the client happens to be signed in to.
+ */
 export function cardVariantFor(provider: string): WorkBuddyCardVariant | undefined {
-  return CARD_VARIANTS.find((card) => card.id === provider)
+  const exact = CARD_VARIANTS.find((card) => card.id === provider)
+  if (exact !== undefined) return exact
+  const cached = SLOT_CARDS.get(provider)
+  if (cached !== undefined) return cached
+  for (const base of CARD_VARIANTS) {
+    const suffix = slotSuffixOf(provider, base)
+    if (suffix === undefined) continue
+    const slot: WorkBuddyCardVariant = {
+      ...base,
+      id: provider,
+      statusPath: `${base.statusPath}/${suffix}`,
+      probePath: `${base.probePath}/${suffix}`,
+    }
+    SLOT_CARDS.set(provider, slot)
+    return slot
+  }
+  return undefined
 }

@@ -23,6 +23,7 @@ import { describe, expect, it } from 'vitest'
 import { createSnapshotStore } from '@deepseek-ai/dsh-client-store'
 import { WorkBuddyCreditLabel } from '../../src/client/credit-label.tsx'
 import { WorkBuddyCreditBalance } from '../../src/client/credit-balance.tsx'
+import { cardVariantFor } from '../../src/client/variants.ts'
 import { formatCredit } from '../../src/client/format.ts'
 import { isWorkBuddySessionCredits } from '../../src/client/status-document.ts'
 import { t, signedIn, textOf, useBrowserStubs, useTree } from './harness.ts'
@@ -176,10 +177,18 @@ describe('the balance label beside the model picker', () => {
     },
     // The AI variant's answer, when a test needs the two to differ.
     aiStatus?: Record<string, unknown>,
+    // An account slot's answer, for the providers registered as `<base>--<slug>`.
+    slotStatus?: Record<string, unknown>,
   ): Promise<void> {
     stub.call.mockImplementation(async (url: string) => {
-      const isAI = String(url).includes('/ai/status')
-      const body = isAI ? (aiStatus ?? status) : status
+      const target = String(url)
+      const isAI = target.includes('/ai/status')
+      const isSlot = !isAI && /\/status\/[^/]+$/.test(target)
+      const body = isAI
+        ? (aiStatus ?? status)
+        : isSlot
+          ? (slotStatus ?? status)
+          : status
       if (body === undefined) return { ok: false, json: async () => undefined }
       return { ok: true, json: async () => body }
     })
@@ -284,8 +293,47 @@ describe('the balance label beside the model picker', () => {
     expect(shown).not.toContain('111')
   })
 
-  it('polls while mounted and stops on unmount', async () => {
-    await mount(signedIn({ credits: { total: 7, accounts: [] } }))
+  it('reads the selected account when the session runs a secondary account', async () => {
+    /*
+     * An account the plugin serves from its own credential copy registers as
+     * `workbuddy--<slug>`, and its routes are the base ones with `/<slug>`
+     * appended. The balance belongs to *that* account: resolving only the two
+     * base ids left every secondary account with no figure at all, even though
+     * the host served its status route perfectly.
+     */
+    await mount(
+      signedIn({ credits: { total: 116, accounts: [] } }),
+      { provider: 'workbuddy--d0a4bcc6', model: 'deepseek-v4.1-flash' },
+      undefined,
+      signedIn({ credits: { total: 2075, accounts: [] } }),
+    )
+    const shown = textOf(box.view!)
+    expect(shown).toContain('2075')
+    expect(shown).not.toContain('116')
+    const urls = stub.call.mock.calls.map(([url]) => String(url))
+    expect(urls).toContain('/plugins/dsh-workbuddy-bridge/status/d0a4bcc6')
+    expect(urls).not.toContain('/plugins/dsh-workbuddy-bridge/status')
+  })
+
+  it('resolves slot routes for both products, and nothing else', () => {
+    // The route suffix is the whole contract with `src/accounts.ts`; a drift
+    // there would show one account's balance under another's model.
+    expect(cardVariantFor('workbuddy--d0a4bcc6')).toMatchObject({
+      id: 'workbuddy--d0a4bcc6',
+      statusPath: '/plugins/dsh-workbuddy-bridge/status/d0a4bcc6',
+      probePath: '/plugins/dsh-workbuddy-bridge/probe/d0a4bcc6',
+      appName: 'WorkBuddy',
+    })
+    expect(cardVariantFor('workbuddy-ai--abc12345')).toMatchObject({
+      statusPath: '/plugins/dsh-workbuddy-bridge/ai/status/abc12345',
+      appName: 'WorkBuddy AI',
+    })
+    // A bare separator is not an account, and an unknown provider is not ours.
+    expect(cardVariantFor('workbuddy--')).toBeUndefined()
+    expect(cardVariantFor('deepseek-account')).toBeUndefined()
+  })
+
+  it('polls while mounted and stops on unmount', async () => {    await mount(signedIn({ credits: { total: 7, accounts: [] } }))
     expect(stub.intervals).toBe(1)
     act(() => {
       box.view?.unmount()

@@ -1,8 +1,8 @@
 {
   "name": "dsh-workbuddy-bridge",
   "displayName": "DSH WorkBuddy Bridge",
-  "description": "将 WorkBuddy 桌面 App 包含的模型自动接入 DeepSeek Harness — bring WorkBuddy desktop app models into DeepSeek Harness with zero configuration.",
-  "version": "0.5.14",
+  "description": "灏?WorkBuddy 妗岄潰 App 鍖呭惈鐨勬ā鍨嬭嚜鍔ㄦ帴鍏?DeepSeek Harness 鈥?bring WorkBuddy desktop app models into DeepSeek Harness with zero configuration.",
+  "version": "0.5.15",
   "author": "zlZayn",
   "keywords": [
     "dsh",

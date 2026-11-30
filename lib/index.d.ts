@@ -1058,6 +1058,16 @@ interface WorkBuddyCredential {
   uid: string;
   enterpriseId?: string;
   nickname?: string;
+  /**
+   * The account's numeric user id (`account.uin`), when the desktop document
+   * carries one.
+   *
+   * Non-secret and purely presentational: it is what a second account of the
+   * same product is told apart by in the model picker, because `uid` is a UUID
+   * nobody recognizes and `nickname` is often absent. Never sent upstream — the
+   * uid is what the gateway authenticates with.
+   */
+  uin?: string;
   /** Which storage the credential was read from; refreshes are always `dsh`. */
   source: 'desktop' | 'dsh';
 }
@@ -1919,6 +1929,14 @@ interface Config {
    * the manual route (`GET ...?force=1`) working.
    */
   autoCheckin: boolean;
+  /**
+   * Serve every stored WorkBuddy account, one model group each.
+   *
+   * On by default: an unused multi-account setup costs one directory read at
+   * start, and a user who signed two accounts in has no other way to reach the
+   * second one.
+   */
+  discoverAccounts: boolean;
 }
 /**
  * Every field is `.volatile()`, and both reasons matter:
@@ -1963,12 +1981,14 @@ declare const Config: z<Schemastery.ObjectS<NoInfer<{
   probeConsent: z<boolean, boolean, "volatile-defined">;
   useMaximumContextWindow: z<boolean, boolean, "volatile-defined">;
   autoCheckin: z<boolean, boolean, "volatile-defined">;
+  discoverAccounts: z<boolean, boolean, "volatile-defined">;
 }>>, Schemastery.ObjectT<NoInfer<{
   authFile: z<string, string, "volatile-defined">;
   authFileAI: z<string, string, "volatile-defined">;
   probeConsent: z<boolean, boolean, "volatile-defined">;
   useMaximumContextWindow: z<boolean, boolean, "volatile-defined">;
   autoCheckin: z<boolean, boolean, "volatile-defined">;
+  discoverAccounts: z<boolean, boolean, "volatile-defined">;
 }>>, "plain">;
 /**
  * The account key model-visibility preferences are stored under: the stable

@@ -47,11 +47,26 @@ import { registerWorkBuddyStatusRoute } from './web/status.ts'
 import { registerWorkBuddyCreditRoute } from './web/credit.ts'
 import { registerWorkBuddyCheckinRoute } from './web/checkin.ts'
 import { createProbeKey, registerWorkBuddyProbeRoute } from './web/probe-route.ts'
+import { registerWorkBuddyAccountsRoute } from './web/accounts.ts'
+import {
+  ensureWorkBuddyAccountsDirectory,
+  readWorkBuddyAccountSlots,
+  rememberWorkBuddyAccount,
+  workbuddyAccountsDirectory,
+  workbuddySlotDesktopPath,
+  workbuddySlotVariant,
+  type WorkBuddyAccountSlot,
+} from './accounts.ts'
 import type { WorkBuddyModelInfo } from './catalog/index.ts'
-import type { WorkBuddyWebCatalog, WorkBuddyWebProbeSection } from './shared/paths.ts'
+import type {
+  WorkBuddyWebAccount,
+  WorkBuddyWebCatalog,
+  WorkBuddyWebProbeSection,
+} from './shared/paths.ts'
+import { WORKBUDDY_ACCOUNTS_PATH } from './shared/paths.ts'
 import { clearHostHeartbeat, writeHostHeartbeat } from './web/heartbeat.ts'
 import { WORKBUDDY_BRIDGE_VERSION } from './version.ts'
-import { CN_VARIANT, WORKBUDDY_VARIANTS, type WorkBuddyVariant } from './variants.ts'
+import { WORKBUDDY_VARIANTS, type WorkBuddyVariant } from './variants.ts'
 
 export {
   WORKBUDDY_PROVIDER,
@@ -252,6 +267,14 @@ export interface Config {
    * the manual route (`GET ...?force=1`) working.
    */
   autoCheckin: boolean
+  /**
+   * Serve every stored WorkBuddy account, one model group each.
+   *
+   * On by default: an unused multi-account setup costs one directory read at
+   * start, and a user who signed two accounts in has no other way to reach the
+   * second one.
+   */
+  discoverAccounts: boolean
 }
 
 /** Explicit CN desktop auth-file path (shared by the plugin schema and its section). */
@@ -293,6 +316,22 @@ const AUTO_CHECKIN_FIELD = z
   .default(true)
   .volatile()
   .description('Claim the daily WorkBuddy check-in credit automatically (on by default)')
+
+/**
+ * Serve every account the plugin has seen, not just the one signed in today.
+ *
+ * On by default: an unused feature costs nothing (a single directory read at
+ * start), while a user who has signed two accounts in has no way to discover
+ * the feature existed if it started off. Turning it off leaves only the
+ * currently signed-in account per product.
+ */
+const DISCOVER_ACCOUNTS_FIELD = z
+  .boolean()
+  .default(true)
+  .volatile()
+  .description(
+    'Serve every WorkBuddy account this plugin has seen, one model group each (on by default)',
+  )
 
 /**
  * Every field is `.volatile()`, and both reasons matter:
@@ -338,6 +377,7 @@ export const Config = z.object({
   probeConsent: PROBE_CONSENT_FIELD,
   useMaximumContextWindow: MAXIMUM_CONTEXT_WINDOW_FIELD,
   autoCheckin: AUTO_CHECKIN_FIELD,
+  discoverAccounts: DISCOVER_ACCOUNTS_FIELD,
 })
 
 /**
@@ -360,12 +400,30 @@ function configOf(refs: ConfigRefs): Config {
     probeConsent: refs.probeConsent?.get() ?? false,
     useMaximumContextWindow: refs.useMaximumContextWindow?.get() ?? true,
     autoCheckin: refs.autoCheckin?.get() ?? true,
+    discoverAccounts: refs.discoverAccounts?.get() ?? true,
   }
 }
 
 /** One variant's live runtime, assembled by {@link createVariantRuntime}. */
 interface VariantRuntime {
   variant: WorkBuddyVariant
+  /**
+   * The account slot this runtime serves, when it is not the product's primary
+   * one. Undefined means "the account the desktop app has signed in right now".
+   */
+  slot?: WorkBuddyAccountSlot
+  /** The unsuffixed product variant; see {@link baseVariantOf}. */
+  baseVariant: WorkBuddyVariant
+  /**
+   * The uid this runtime last read, when it read one.
+   *
+   * Recorded during the pre-registration adoption pass and used only to drop a
+   * slot that duplicates the primary account (a document left behind by the
+   * account that is currently signed in).
+   */
+  uid?: string
+  /** Set when this slot duplicates the primary account and must not register. */
+  duplicateAccount?: boolean
   store: WorkBuddyCredentialStore
   client: WorkBuddyUpstreamClient
   catalog: WorkBuddyCatalog
@@ -497,7 +555,10 @@ export function visibilityAccountOf(
  * @returns the configured path, or `undefined` when the field is empty.
  */
 function configuredAuthFile(config: Config, variant: WorkBuddyVariant): string | undefined {
-  const path = variant.id === CN_VARIANT.id ? config.authFile : config.authFileAI
+  // Keyed by region, not by provider id: an account slot carries a suffixed id
+  // (`workbuddy--3f2a1b8c`) that no `=== CN_VARIANT.id` comparison would match,
+  // but it is the same product and must read the same configured file.
+  const path = variant.region === 'cn' ? config.authFile : config.authFileAI
   return path === '' ? undefined : path
 }
 
@@ -509,7 +570,24 @@ function configuredAuthFile(config: Config, variant: WorkBuddyVariant): string |
  * fallback would misdescribe whichever variant it was not captured from.
  */
 function fallbackFor(variant: WorkBuddyVariant): readonly WorkBuddyModelInfo[] {
-  return variant.id === CN_VARIANT.id ? FALLBACK_WORKBUDDY_MODELS : FALLBACK_WORKBUDDY_AI_MODELS
+  // Region, for the same reason as {@link configuredAuthFile}: a slot's id is
+  // suffixed, its product is not.
+  return variant.region === 'cn' ? FALLBACK_WORKBUDDY_MODELS : FALLBACK_WORKBUDDY_AI_MODELS
+}
+
+/**
+ * The unsuffixed product variant a runtime belongs to.
+ *
+ * Primary runtimes are one of {@link WORKBUDDY_VARIANTS} by identity; slots are
+ * `workbuddy--<slug>` and `workbuddy-ai--<slug>`. Both answer here so callers
+ * never compare provider ids to decide what product they are looking at.
+ */
+function baseVariantOf(variant: WorkBuddyVariant): WorkBuddyVariant {
+  return (
+    WORKBUDDY_VARIANTS.find((candidate) => candidate.id === variant.id) ??
+    WORKBUDDY_VARIANTS.find((candidate) => variant.id.startsWith(`${candidate.id}--`)) ??
+    variant
+  )
 }
 
 /** Build one variant's stores and probe state. */
@@ -519,6 +597,7 @@ function createVariantRuntime(
   identityOf: (variantId: string) => string | undefined,
   accountOf: (variantId: string) => string | undefined,
   creditIndex: WorkBuddySessionCreditIndex,
+  slot?: WorkBuddyAccountSlot,
 ): VariantRuntime {
   const client = new WorkBuddyUpstreamClient({
     // Diagnostic only, and cheap when disarmed (`rememberChatRequest` returns
@@ -535,12 +614,20 @@ function createVariantRuntime(
   const configured = configuredAuthFile(config, variant)
   const store = new WorkBuddyCredentialStore({
     variant,
-    ...(configured === undefined ? {} : { desktopPath: configured }),
+    // A slot's authority is its own document. Pointing `desktopPath` at a file
+    // that is never created makes the desktop branch answer `undefined`, so a
+    // slot cannot adopt whoever happens to be signed in on this machine — the
+    // failure mode that would turn two providers into two names for one account.
+    ...(slot === undefined
+      ? configured === undefined
+        ? {}
+        : { desktopPath: configured }
+      : { desktopPath: workbuddySlotDesktopPath(), ownPath: slot.path }),
     refresh: (credential) => client.refreshToken(credential),
   })
   const fallback = fallbackFor(variant)
   const catalog = new WorkBuddyCatalog(fallback)
-  if (variant.id !== CN_VARIANT.id)
+  if (variant.region !== 'cn')
     catalog.setUseMaximumContextWindow(config.useMaximumContextWindow === true)
   // Start hidden: a variant must serve no models until an account has actually
   // been adopted, so a signed-out variant is empty rather than showing a roster
@@ -574,6 +661,8 @@ function createVariantRuntime(
     variant,
     store,
     client,
+    ...(slot === undefined ? {} : { slot }),
+    baseVariant: baseVariantOf(variant),
     catalog,
     probeStore,
     probeService,
@@ -682,6 +771,10 @@ function detectedFirst<T extends { probedAt?: number }>(rows: readonly T[]): T[]
  * @returns whether the provider registered.
  */
 async function startVariant(ctx: Context, runtime: VariantRuntime): Promise<boolean> {
+  // A slot that turns out to be the account already served by its product's
+  // primary runtime registers nothing: two providers for one account would show
+  // the same models twice and split the picker's memory of "last used".
+  if (runtime.duplicateAccount === true) return false
   const { variant, store, client, catalog, probeService, creditLog } = runtime
   const shim = createWorkBuddyShim({
     store,
@@ -810,15 +903,42 @@ export function apply(ctx: Context, refs: ConfigRefs): void {
   // may switch providers mid-conversation, so a per-variant index would lose
   // every message sent under the other provider.
   const creditIndex = new WorkBuddySessionCreditIndex()
-  const runtimes = WORKBUDDY_VARIANTS.map((variant) =>
-    createVariantRuntime(
-      config(),
-      variant,
-      (id) => lastIdentities.get(id),
-      (id) => lastAccounts.get(id),
-      creditIndex,
-    ),
-  )
+  const identityOf = (id: string): string | undefined => lastIdentities.get(id)
+  const accountOf = (id: string): string | undefined => lastAccounts.get(id)
+  /**
+   * Every runtime to bring up: one primary per product, plus one per stored
+   * account slot.
+   *
+   * Slots are read once, here, so the set is fixed for the lifetime of this
+   * plugin instance — a restart is what picks up a newly written document,
+   * the same way a new sign-in is picked up by the credential sweep rather
+   * than by rebuilding providers.
+   */
+  const buildRuntimes = (): VariantRuntime[] => {
+    const initial = config()
+    const built: VariantRuntime[] = []
+    for (const base of WORKBUDDY_VARIANTS) {
+      built.push(createVariantRuntime(initial, base, identityOf, accountOf, creditIndex))
+      if (initial.discoverAccounts !== true) continue
+      for (const slot of readWorkBuddyAccountSlots(base)) {
+        built.push(
+          createVariantRuntime(
+            initial,
+            workbuddySlotVariant(base, slot),
+            identityOf,
+            accountOf,
+            creditIndex,
+            slot,
+          ),
+        )
+      }
+    }
+    return built
+  }
+  // Created up front so `workbuddyAccountsDirectory()` is a real path in the
+  // card's "add an account" copy before any account has been snapshotted.
+  ensureWorkBuddyAccountsDirectory()
+  const runtimes = buildRuntimes()
 
   // Same-origin routes backing each Plugin-configuration card; the webServer
   // service is optional (a headless profile serves no browser).
@@ -912,6 +1032,32 @@ export function apply(ctx: Context, refs: ConfigRefs): void {
     // away from both — mid-thread, so a per-variant route would strand every
     // message whose turn ran under the other one.
     registerWorkBuddyCreditRoute(webCtx, { credits: creditIndex })
+    // One row per served account, so the card can render an entry per account
+    // instead of guessing which slot it is talking to. The route is mounted
+    // even when only the primary accounts exist: an empty extra list is what
+    // tells the card "one account per product", which is the pre-slot default.
+    registerWorkBuddyAccountsRoute(webCtx, {
+      path: WORKBUDDY_ACCOUNTS_PATH,
+      directory: () => workbuddyAccountsDirectory(),
+      accounts: async () => {
+        const rows: WorkBuddyWebAccount[] = []
+        for (const runtime of runtimes) {
+          if (runtime.duplicateAccount === true) continue
+          const credential = await runtime.store.current().catch(() => undefined)
+          rows.push({
+            id: runtime.variant.id,
+            displayName: runtime.variant.displayName,
+            ...(credential?.uin === undefined ? {} : { uin: credential.uin }),
+            ...(credential?.nickname === undefined ? {} : { nickname: credential.nickname }),
+            primary: runtime.slot === undefined,
+            signedIn: credential !== undefined,
+            statusPath: runtime.variant.statusPath,
+            checkinPath: runtime.variant.checkinPath,
+          })
+        }
+        return rows
+      },
+    })
     for (const runtime of runtimes) {
       registerWorkBuddyStatusRoute(webCtx, {
         path: runtime.variant.statusPath,
@@ -948,7 +1094,7 @@ export function apply(ctx: Context, refs: ConfigRefs): void {
         // Reported as a fact, not edited from here: the preference is a
         // configuration field now, and the card points at the settings page
         // rather than writing a second, competing copy of it.
-        ...(runtime.variant.id === CN_VARIANT.id
+        ...(runtime.baseVariant.region === 'cn'
           ? {}
           : {
               useMaximumContextWindow: () => config().useMaximumContextWindow,
@@ -1285,9 +1431,34 @@ export function apply(ctx: Context, refs: ConfigRefs): void {
    *
    * @see .agents/notes/2026-10-02-startup-window-fix-direction.md
    */
+  const primaryUidOf = (baseVariant: WorkBuddyVariant): string | undefined =>
+    runtimes.find(
+      (candidate) => candidate.slot === undefined && candidate.baseVariant.id === baseVariant.id,
+    )?.uid
+
   const adoptBeforeRegistering = async (runtime: VariantRuntime): Promise<void> => {
     const credential = await readCredential(runtime)
     if (stopped) return
+    if (credential !== undefined) runtime.uid = credential.uid
+    if (credential !== undefined && runtime.slot !== undefined) {
+      // A document left behind by the account that is signed in right now would
+      // otherwise register a second provider serving the very same account.
+      // The primary has already adopted by the time a slot runs, so its uid is
+      // the authority on "who is currently signed in".
+      const primaryUid = primaryUidOf(runtime.baseVariant)
+      if (primaryUid !== undefined && primaryUid === credential.uid) {
+        runtime.duplicateAccount = true
+        return
+      }
+    }
+    if (credential !== undefined) {
+      // Every account is seen here first — as the desktop sign-in, or as a slot
+      // already carrying its own document — so this is what makes an account
+      // keep its own provider after the user signs into another one. Awaited
+      // rather than fired off: plugin start must not outlive the write, or a
+      // teardown (or a test's temp-dir cleanup) races the file it creates.
+      await rememberWorkBuddyAccount(runtime.baseVariant, credential)
+    }
     adoptIdentity(
       runtime,
       credential === undefined ? undefined : credentialIdentity(credential),
@@ -1311,9 +1482,25 @@ export function apply(ctx: Context, refs: ConfigRefs): void {
    * slow credential read must not hold the other product's models back.
    */
   const startAll = async (): Promise<void> => {
-    await Promise.all(runtimes.map((runtime) => adoptBeforeRegistering(runtime)))
+    // Primaries first: a slot has to know which account the desktop app has
+    // adopted before it can tell whether it duplicates it.
+    await Promise.all(
+      runtimes
+        .filter((runtime) => runtime.slot === undefined)
+        .map((runtime) => adoptBeforeRegistering(runtime)),
+    )
     if (stopped) return
-    await Promise.all(runtimes.map(async (runtime) => startVariant(ctx, runtime)))
+    await Promise.all(
+      runtimes
+        .filter((runtime) => runtime.slot !== undefined)
+        .map((runtime) => adoptBeforeRegistering(runtime)),
+    )
+    if (stopped) return
+    await Promise.all(
+      runtimes
+        .filter((runtime) => runtime.duplicateAccount !== true)
+        .map(async (runtime) => startVariant(ctx, runtime)),
+    )
     if (stopped) return
     // The host bundle is live: write a heartbeat so the status CLI can report
     // host health without a browser. Cleared on disposal; a stale heartbeat

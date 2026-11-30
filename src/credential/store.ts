@@ -46,6 +46,16 @@ export interface WorkBuddyCredential {
   uid: string
   enterpriseId?: string
   nickname?: string
+  /**
+   * The account's numeric user id (`account.uin`), when the desktop document
+   * carries one.
+   *
+   * Non-secret and purely presentational: it is what a second account of the
+   * same product is told apart by in the model picker, because `uid` is a UUID
+   * nobody recognizes and `nickname` is often absent. Never sent upstream — the
+   * uid is what the gateway authenticates with.
+   */
+  uin?: string
   /** Which storage the credential was read from; refreshes are always `dsh`. */
   source: 'desktop' | 'dsh'
 }
@@ -300,6 +310,7 @@ export function parseWorkBuddyAuth(text: string): WorkBuddyCredential | undefine
     typeof auth['refreshExpiresAt'] === 'number' ? expiryToMs(auth['refreshExpiresAt']) : undefined
   const enterpriseId = optionalString(identity['enterpriseId'])
   const nickname = optionalString(identity['nickname'])
+  const uin = optionalString(identity['uin'])
   const credential: WorkBuddyCredential = {
     accessToken,
     refreshToken: typeof auth['refreshToken'] === 'string' ? auth['refreshToken'] : '',
@@ -309,6 +320,7 @@ export function parseWorkBuddyAuth(text: string): WorkBuddyCredential | undefine
     uid: optionalString(identity['uid']) ?? '',
     ...(enterpriseId === undefined ? {} : { enterpriseId }),
     ...(nickname === undefined ? {} : { nickname }),
+    ...(uin === undefined ? {} : { uin }),
     source: 'desktop',
   }
   return credential
@@ -345,6 +357,7 @@ function parseOwnDocument(text: string): WorkBuddyCredential | undefined {
     typeof stored['refreshExpiresAtMs'] === 'number' ? stored['refreshExpiresAtMs'] : undefined
   const enterpriseId = optionalString(stored['enterpriseId'])
   const nickname = optionalString(stored['nickname'])
+  const uin = optionalString(stored['uin'])
   return {
     accessToken,
     refreshToken: typeof stored['refreshToken'] === 'string' ? stored['refreshToken'] : '',
@@ -354,6 +367,7 @@ function parseOwnDocument(text: string): WorkBuddyCredential | undefined {
     uid: optionalString(stored['uid']) ?? '',
     ...(enterpriseId === undefined ? {} : { enterpriseId }),
     ...(nickname === undefined ? {} : { nickname }),
+    ...(uin === undefined ? {} : { uin }),
     source: 'dsh',
   }
 }

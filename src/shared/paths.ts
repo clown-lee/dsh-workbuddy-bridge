@@ -98,6 +98,44 @@ export interface WorkBuddyWebCheckin {
 export const WORKBUDDY_CREDIT_PATH = '/plugins/dsh-workbuddy-bridge/credit'
 
 /**
+ * Plugin-owned route listing every account the plugin serves, one per slot.
+ *
+ * The card needs it to render a row per account: the slot routes carry a
+ * per-account suffix the browser half cannot derive (the suffix comes from the
+ * account's uid), so the host has to publish the mapping. Read-only, carries no
+ * credential material, and answers through the same loopback guard as the
+ * status route.
+ */
+export const WORKBUDDY_ACCOUNTS_PATH = '/plugins/dsh-workbuddy-bridge/accounts'
+
+/** One account slot, as the card lists it. */
+export interface WorkBuddyWebAccount {
+  /** Provider id, e.g. `workbuddy--3f2a1b8c`. */
+  id: string
+  /** Model-group heading, e.g. `WorkBuddy · 330119267881`. */
+  displayName: string
+  /** `account.uin`, when known — the human-recognizable account name. */
+  uin?: string
+  /** `account.nickname`, when known. */
+  nickname?: string
+  /** Whether this slot is the one the desktop app has signed in right now. */
+  primary: boolean
+  /** Whether the slot's own document is currently usable (not expired). */
+  signedIn: boolean
+  /** This slot's status route. */
+  statusPath: string
+  /** This slot's check-in route. */
+  checkinPath: string
+}
+
+/** The accounts route's answer. */
+export interface WorkBuddyWebAccounts {
+  accounts: readonly WorkBuddyWebAccount[]
+  /** Where the per-account documents live, for the card's "add an account" copy. */
+  directory: string
+}
+
+/**
  * The credit route's answer: one Session's per-message costs.
  *
  * `credits` is keyed by DSH `messageId` and is always present (an empty object
